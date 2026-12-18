@@ -47,15 +47,42 @@
 // Debug log — writes to ks_debug.log next to the exe
 // ============================================================
 // Disabled by default.  Toggle from the tray context menu.
-// Entries are timestamped.  When the file exceeds MAX_LOG_BYTES
-// the oldest half is discarded (roll).
+// Entries are timestamped.  When a file exceeds its size cap the
+// oldest half is discarded (roll).
+//
+// Two files, same folder, same on/off switch:
+//   ks_debug.log   everything (focus changes, guard stats, ...): rolls fast
+//   ks_events.log  decisions only (detection, correction, undo, rejection,
+//                  manual switch, calibration, startup flags): small, so it
+//                  keeps weeks of history for reviewing false switches.
 // ============================================================
 static std::wstring g_debugLogPath;
+static std::wstring g_eventsLogPath;
 static std::ofstream g_debugLog;
+static std::ofstream g_eventsLog;
 // Dbg() is also called from the updater's background threads.
 static std::recursive_mutex g_dbgMutex;
 static bool          g_debugLogEnabled = false;
-static constexpr size_t MAX_LOG_BYTES = 512 * 1024;  // 512 KB
+static constexpr size_t MAX_LOG_BYTES    = 512 * 1024;       // 512 KB
+static constexpr size_t MAX_EVENTS_BYTES = 2 * 1024 * 1024;  // 2 MB
+
+// Lines whose tag starts with one of these also go to ks_events.log.
+static bool IsEventLine(const char* msg) {
+    static const char* const kTags[] = {
+        "===", "DETECTION:", "CORRECT:", "SENDING(", "UNDO:", "REJECT:",
+        "PENDING-REJECTION:", "FEEDBACK:", "OVERRIDE:", "EXCEPTION-FALLBACK:",
+        "MANUAL-SWITCH:", "EXCL:", "FN-CONTEXT:", "CALIB:", "SKIP:",
+        "PRIVACY:",
+    };
+    for (const char* t : kTags)
+        if (strncmp(msg, t, strlen(t)) == 0) return true;
+    return false;
+}
+
+static std::wstring SiblingPath(const std::wstring& path, const wchar_t* name) {
+    size_t pos = path.find_last_of(L"\\/");
+    return (pos == std::wstring::npos ? std::wstring() : path.substr(0, pos + 1)) + name;
+}
 
 static void DbgInit() {
     // Build the path once; the file is only opened when enabled.
@@ -84,22 +111,28 @@ static void DbgOpen() {
                 g_debugLogPath = p;   // so rolling uses the same file
         }
     }
+    // The events log lives next to whichever debug log opened.
+    if (g_debugLog.is_open() && !g_eventsLog.is_open()) {
+        g_eventsLogPath = SiblingPath(g_debugLogPath, L"ks_events.log");
+        g_eventsLog.open(g_eventsLogPath.c_str(), std::ios::app);
+    }
 }
 
 static void DbgClose() {
     if (g_debugLog.is_open()) g_debugLog.close();
+    if (g_eventsLog.is_open()) g_eventsLog.close();
 }
 
-// Roll the log file: keep the newest half, discard the oldest.
-static void DbgRollIfNeeded() {
-    if (!g_debugLog.is_open()) return;
-    g_debugLog.flush();
+// Roll one log file: keep the newest half, discard the oldest.
+static void RollFileIfNeeded(std::ofstream& f, const std::wstring& path, size_t maxBytes) {
+    if (!f.is_open()) return;
+    f.flush();
 
     // Check current file size
-    std::ifstream in(g_debugLogPath.c_str(), std::ios::ate | std::ios::binary);
+    std::ifstream in(path.c_str(), std::ios::ate | std::ios::binary);
     if (!in) return;
     auto fileSize = static_cast<size_t>(in.tellg());
-    if (fileSize <= MAX_LOG_BYTES) return;
+    if (fileSize <= maxBytes) return;
 
     // Read entire file, keep the newest half starting at a newline
     in.seekg(0);
@@ -115,13 +148,13 @@ static void DbgRollIfNeeded() {
     std::string kept = content.substr(cutPos);
 
     // Re-open in truncate mode and write the kept portion
-    DbgClose();
+    f.close();
     {
-        std::ofstream out(g_debugLogPath.c_str(), std::ios::trunc);
+        std::ofstream out(path.c_str(), std::ios::trunc);
         out << "[LOG ROLLED — older entries discarded]\n";
         out << kept;
     }
-    DbgOpen();
+    f.open(path.c_str(), std::ios::app);
 }
 
 static void DbgSetEnabled(bool enabled) {
@@ -150,18 +183,27 @@ static std::wstring g_lastDetectText;
 static bool         g_lastCaseExcluded = false;
 
 static std::string ws2s(const std::wstring& w) {
-    // Simple lossy conversion for logging.
+    // Typed text for the logs, UTF-8.
     // Privacy: unless the user opted out of redaction, never write the
-    // typed text itself to the debug log — only its length.
+    // typed text itself — only its length.  Text containing a digit is
+    // never written even when redaction is off: digits are where card
+    // numbers, IDs, phone numbers and PINs live, and no language decision
+    // needs them.
     if (Security::RedactDebugLog.load()) {
         return "<len=" + std::to_string(w.size()) + ">";
     }
-    std::string s;
     for (wchar_t c : w) {
-        if (c < 128) s += (char)c;
-        else { s += "[U+"; char buf[8]; sprintf(buf, "%04X", (unsigned)c); s += buf; s += "]"; }
+        if (c >= L'0' && c <= L'9')
+            return "<len=" + std::to_string(w.size()) + " digits-hidden>";
     }
-    return s;
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(),
+                                nullptr, 0, nullptr, nullptr);
+    std::string s(n > 0 ? n : 0, '\0');
+    if (n > 0)
+        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(),
+                            &s[0], n, nullptr, nullptr);
+    return "\"" + s + "\"";
 }
 
 static void Dbg(const char* fmt, ...) {
@@ -172,9 +214,22 @@ static void Dbg(const char* fmt, ...) {
     char buf[1024];
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    g_debugLog << "[" << DbgTimestamp() << "] " << buf << std::endl;
-    g_debugLog.flush();
-    DbgRollIfNeeded();
+    std::string ts = DbgTimestamp();
+    g_debugLog << "[" << ts << "] " << buf << std::endl;
+    RollFileIfNeeded(g_debugLog, g_debugLogPath, MAX_LOG_BYTES);
+    if (g_eventsLog.is_open() && IsEventLine(buf)) {
+        g_eventsLog << "[" << ts << "] " << buf << std::endl;
+        RollFileIfNeeded(g_eventsLog, g_eventsLogPath, MAX_EVENTS_BYTES);
+    }
+}
+
+// Startup / enable line: which privacy switches are actually in effect.
+// (2026-12-17: settings.json said redact_debug_log=false yet the log was
+// redacted; this line makes the live value visible instead of guessed.)
+static void DbgPrivacyFlags() {
+    Dbg("PRIVACY: redact_debug_log=%d collect_feedback=%d protect_secure_fields=%d",
+        (int)Security::RedactDebugLog.load(), (int)Security::CollectFeedback.load(),
+        (int)Security::ProtectSecureFields.load());
 }
 
 // ============================================================
@@ -2717,6 +2772,7 @@ static void SetDebugLog(bool on) {
     if (g_debugLogEnabled) {
         Dbg("=== Debug logging enabled (v%s) ===",
             std::string(Config::VERSION, Config::VERSION + wcslen(Config::VERSION)).c_str());
+        DbgPrivacyFlags();
     }
 }
 
@@ -2928,8 +2984,15 @@ static LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             g_windows->Cleanup();
         }
         // Dump skip-reason guard counters to the debug log
+        // (only when a counter moved: an idle minute used to add a line,
+        //  ~half of ks_debug.log, pushing history out within a day)
         if (g_debugLogEnabled) {
-            Dbg("GUARD-STATS: %s", Config::Guards.Summary().c_str());
+            static std::string lastSummary;
+            std::string summary = Config::Guards.Summary();
+            if (summary != lastSummary) {
+                Dbg("GUARD-STATS: %s", summary.c_str());
+                lastSummary = summary;
+            }
         }
         return 0;
     }
@@ -3082,6 +3145,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int) {
             DbgSetEnabled(true);
             Dbg("=== Debug logging enabled from settings.json ===");
         }
+        DbgPrivacyFlags();
         if (Security::CollectFeedback.load())
             Feedback::LoggingEnabled.store(true);
     }
