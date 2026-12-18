@@ -4,7 +4,8 @@
 Outputs (in model/triage_data/):
   lexicon_{lang}.txt    — filtered, normalized, deduped, sorted word list
                           (lowercase; Hebrew finals normalized; strictly
-                          language-alphabet characters only)
+                          language-alphabet characters only, except the
+                          Hebrew geresh "'": see HE_GERESH)
   trigrams_{lang}.json  — character-trigram log10-prob table with boundary
                           markers, add-k smoothing floor, and calibration
                           stats (mean/std of per-word avg logprob) used to
@@ -41,6 +42,24 @@ ALPHABETS = {
     "he": set(chr(c) for c in range(0x05D0, 0x05EB)),
 }
 
+# Hand-curated words the vocabulary lacks (everyday words, slang, laughter,
+# brands, tech loanwords).  One word per line; '#' starts a comment.
+SUPPLEMENT_FILES = {
+    "he": os.path.join(SCRIPT_DIR, "vocabulary", "hebrew_supplement"),
+}
+
+# Hebrew geresh / gershayim (ASCII as typed on the Hebrew layout, plus the
+# Unicode punctuation forms).  How they reach the triage in the app
+# (cpp/src/main.cpp builds detectionText from alpha chars + spaces only):
+#   * text typed on the Hebrew layout loses them  -> "צ'יפס" arrives as "ציפס"
+#   * text typed on the English layout keeps letters only, then converts:
+#     the W key becomes the geresh "'"           -> "צ'יפס" arrives intact
+#     Shift+' ('"') is not a letter and is dropped -> "צה"ל" arrives as "צהל"
+# So each such word is emitted stripped, and words with a geresh (but no
+# gershayim) are also emitted with the ASCII "'" kept.
+HE_GERESH = "'"
+HE_PUNCT_TO_ASCII = str.maketrans({"׳": "'", "״": '"'})
+
 MIN_LEN = 2
 MAX_LEN = 24
 SMOOTH_K = 0.5          # add-k smoothing for trigram probabilities
@@ -64,19 +83,46 @@ def normalize_word(word: str, lang: str) -> str:
     return w
 
 
+def _read_raw_words(lang: str) -> list[str]:
+    words = []
+    with open(VOCAB_FILES[lang], encoding="utf-8") as f:
+        words.extend(f)
+    supp = SUPPLEMENT_FILES.get(lang)
+    if supp:
+        with open(supp, encoding="utf-8") as f:
+            words.extend(l for l in f if not l.lstrip().startswith("#"))
+    return words
+
+
+def _forms(w: str, lang: str) -> list[str]:
+    """Lexicon forms of one normalized raw word (see HE_GERESH above)."""
+    if lang != "he":
+        return [w]
+    w = w.translate(HE_PUNCT_TO_ASCII)
+    if "'" not in w and '"' not in w:
+        return [w]
+    forms = [w.replace("'", "").replace('"', "")]
+    if '"' not in w:
+        forms.append(w)
+    return forms
+
+
+def _valid(w: str, alphabet: set[str], lang: str) -> bool:
+    if not (MIN_LEN <= len(w) <= MAX_LEN):
+        return False
+    core = w.replace(HE_GERESH, "") if lang == "he" else w
+    if w.startswith("'") or not core.isalpha():
+        return False
+    return all(c in alphabet for c in core)
+
+
 def load_lexicon(lang: str) -> list[str]:
     alphabet = ALPHABETS[lang]
     seen: set[str] = set()
-    with open(VOCAB_FILES[lang], encoding="utf-8") as f:
-        for line in f:
-            w = normalize_word(line, lang)
-            if not (MIN_LEN <= len(w) <= MAX_LEN):
-                continue
-            if not w.isalpha():
-                continue
-            if any(c not in alphabet for c in w):
-                continue
-            seen.add(w)
+    for line in _read_raw_words(lang):
+        for w in _forms(normalize_word(line, lang), lang):
+            if _valid(w, alphabet, lang):
+                seen.add(w)
     return sorted(seen)
 
 
@@ -141,7 +187,9 @@ def main() -> None:
         print(f"[{lang}] {len(words)} words -> {os.path.basename(lex_path)}")
 
         print(f"[{lang}] building trigram table ...", flush=True)
-        table = build_trigram_table(words, lang)
+        # Trigrams stay letters-only: geresh forms are lexicon-only.
+        table = build_trigram_table([w for w in words if HE_GERESH not in w],
+                                    lang)
         tri_path = os.path.join(OUT_DIR, f"trigrams_{lang}.json")
         with open(tri_path, "w", encoding="utf-8") as f:
             json.dump(table, f, ensure_ascii=False)
