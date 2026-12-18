@@ -1,0 +1,48 @@
+# Hebrew words missing from hebrew_vocabulary, merged into the triage lexicon
+# by model/build_triage_artifacts.py.  One word per line, final letters as
+# written (the build normalizes them).  Found 2026-12-17 by an offline check
+# of everyday words against the lexicon.  Geresh/gershayim words (צ'יפס,
+# צה"ל ...) are already in hebrew_vocabulary; the build now keeps them.
+#
+# everyday
+בסדר
+וואלה
+אוקיי
+אוקי
+ביי
+הי
+וואו
+אה
+אהה
+בדיוק
+מאמי
+בכיף
+בשמחה
+כמובן
+בעצם
+כאילו
+סיסמה
+# laughter
+חח
+חחח
+חחחח
+# slang
+אחשלי
+יאפ
+נייס
+# brands
+וואטסאפ
+ווטסאפ
+פייסבוק
+גוגל
+אינסטגרם
+טיקטוק
+יוטיוב
+# tech loanwords
+פיצר
+קומיט
+דיפלוי
+סרבר
+פרונט
+בקאנד
+דאטה
